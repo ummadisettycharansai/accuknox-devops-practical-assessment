@@ -51,7 +51,7 @@ jobs:
             -addext subjectAltName=DNS:wisecow.test -keyout "$RUNNER_TEMP/tls.key" -out "$RUNNER_TEMP/tls.crt"
           kubectl create secret tls wisecow-tls --key="$RUNNER_TEMP/tls.key" --cert="$RUNNER_TEMP/tls.crt"
           helm repo add traefik https://traefik.github.io/charts
-          helm install traefik traefik/traefik --set service.type=ClusterIP --wait --timeout 3m
+          helm install traefik traefik/traefik --set service.spec.type=ClusterIP --wait --timeout 3m
           kubectl port-forward svc/traefik 8443:443 &
           sleep 5
           curl -fsS --retry 5 --retry-all-errors --max-time 10 --cacert "$RUNNER_TEMP/tls.crt" \
