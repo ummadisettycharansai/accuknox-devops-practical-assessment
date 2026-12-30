@@ -1,0 +1,9 @@
+.upstream/
+*.log
+*.key
+*.pem
+*.crt
+.env*
+kubeconfig*
+.local/
+__pycache__/

@@ -1,0 +1,95 @@
+name: WiseCow
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/ummadisettycharansai/accuknox-devops-practical-assessment
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate scripts
+        run: |
+          bash -n Problem-Statement-1/wisecow-app/wisecow.sh
+          shellcheck Problem-Statement-2/*/*.sh
+          Problem-Statement-2/system-health-monitor/health_monitor.sh || test $? = 1
+      - name: Exercise container
+        run: |
+          docker build -t wisecow:local Problem-Statement-1
+          docker run -d -p 127.0.0.1:4499:4499 wisecow:local
+          curl -fsS --retry 5 --retry-connrefused --max-time 5 http://127.0.0.1:4499 | grep '</pre>'
+          Problem-Statement-2/application-health-checker/app_checker.sh http://127.0.0.1:4499
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: assessment
+      - name: Verify rollout and Service routing
+        working-directory: Problem-Statement-1/kubernetes
+        run: |
+          kind load docker-image wisecow:local --name assessment
+          kubectl set image --local -f deployment.yaml wisecow=wisecow:local -o yaml | kubectl apply -f -
+          kubectl apply -f service.yaml -f ingress.yaml
+          kubectl rollout status deployment/wisecow --timeout=120s
+          kubectl port-forward svc/wisecow 8080:80 &
+          curl -fsS --retry 6 --retry-connrefused --max-time 5 http://127.0.0.1:8080 | grep '</pre>'
+      - run: docker save -o image.tar wisecow:local
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: image
+          path: image.tar
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: image
+      - name: Publish tested image
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          docker load -i image.tar
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for tag in "$GITHUB_SHA" main; do
+            docker tag wisecow:local "$IMAGE:$tag"
+            docker push "$IMAGE:$tag"
+          done
+
+  deploy:
+    needs: publish
+    if: vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency: production
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deploy commit and verify HTTPS
+        working-directory: Problem-Statement-1/kubernetes
+        env:
+          CONFIG: ${{ secrets.KUBE_CONFIG_B64 }}
+          HOST: ${{ vars.WISECOW_HOST }}
+        run: |
+          set -euo pipefail
+          [[ "$HOST" =~ ^[a-z0-9.-]+$ ]]
+          umask 077
+          export KUBECONFIG="$RUNNER_TEMP/config"
+          trap 'rm -f "$KUBECONFIG"' EXIT
+          printf '%s' "${CONFIG:?Missing kubeconfig}" | base64 -d > "$KUBECONFIG"
+          kubectl set image --local -f deployment.yaml wisecow="$IMAGE:$GITHUB_SHA" -o yaml | kubectl -n wisecow apply -f -
+          kubectl -n wisecow apply -f service.yaml
+          sed "s/wisecow.test/$HOST/g" ingress.yaml | kubectl -n wisecow apply -f -
+          kubectl -n wisecow rollout status deployment/wisecow --timeout=180s
+          curl -fsS --max-time 10 --retry 4 "https://$HOST/" | grep '</pre>'
